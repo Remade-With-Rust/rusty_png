@@ -40,7 +40,8 @@
 
 use std::io::Write;
 
-use flate2::{write::DeflateEncoder, Compress, Compression, FlushCompress};
+use crate::flate::ZlibWriter;
+use rusty_zlib::{Deflate, DeflateFlush, Status};
 
 /// Smallest block worth splitting off, in filtered bytes.
 ///
@@ -128,7 +129,7 @@ pub fn compress_parallel_to<W: Write>(
 
     if nblocks <= 1 {
         // Serial path — identical bytes to the ordinary encoder.
-        let mut e = DeflateEncoder::new(&mut *w, Compression::new(level));
+        let mut e = ZlibWriter::raw(&mut *w, level);
         e.write_all(filtered)?;
         e.finish()?;
     } else {
@@ -179,15 +180,15 @@ fn compress_block(chunk: &[u8], level: u32, is_last: bool) -> std::io::Result<Ve
     // copy is 64 KiB at a time against a multi-megabyte block — irrelevant next
     // to DEFLATE itself, and it keeps the no-unsafe promise intact.
     const SCRATCH: usize = 64 * 1024;
-    let mut c = Compress::new(Compression::new(level), false);
+    let mut c = Deflate::new(level.min(9) as i32, false, 15);
     let mut out = Vec::with_capacity(chunk.len() / 2 + 64);
     let mut buf = vec![0u8; SCRATCH];
     let mut input = chunk;
 
     while !input.is_empty() {
         let (before_in, before_out) = (c.total_in(), c.total_out());
-        c.compress(input, &mut buf, FlushCompress::None)
-            .map_err(std::io::Error::other)?;
+        c.compress(input, &mut buf, DeflateFlush::NoFlush)
+            .map_err(|e| std::io::Error::other(e.as_str()))?;
         let produced = (c.total_out() - before_out) as usize;
         let consumed = (c.total_in() - before_in) as usize;
         out.extend_from_slice(&buf[..produced]);
@@ -200,19 +201,19 @@ fn compress_block(chunk: &[u8], level: u32, is_last: bool) -> std::io::Result<Ve
     // Non-final blocks end on a byte boundary with the dictionary reset, so the
     // next block's raw output can be appended verbatim.
     let flush = if is_last {
-        FlushCompress::Finish
+        DeflateFlush::Finish
     } else {
-        FlushCompress::Full
+        DeflateFlush::FullFlush
     };
     loop {
         let before_out = c.total_out();
         let status = c
             .compress(&[], &mut buf, flush)
-            .map_err(std::io::Error::other)?;
+            .map_err(|e| std::io::Error::other(e.as_str()))?;
         let produced = (c.total_out() - before_out) as usize;
         out.extend_from_slice(&buf[..produced]);
         match status {
-            flate2::Status::StreamEnd => break,
+            Status::StreamEnd => break,
             _ if produced == 0 => break,
             _ => {}
         }
@@ -246,13 +247,11 @@ fn zlib_header(level: u32) -> [u8; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Read;
 
     fn roundtrip(data: &[u8], stride: usize, threads: usize) {
         let z = compress_parallel(data, stride, 6, threads).expect("compress");
-        let mut d = flate2::read::ZlibDecoder::new(&z[..]);
-        let mut back = Vec::new();
-        d.read_to_end(&mut back).expect("the stream must be valid zlib");
+        // Adler-32 checked: the hand-assembled trailer must be right too.
+        let back = crate::flate::decompress_to_vec(&z).expect("the stream must be valid zlib");
         assert_eq!(back, data, "threads={threads}: round-trip mismatch");
     }
 
@@ -278,10 +277,22 @@ mod tests {
     #[test]
     fn small_inputs_stay_serial() {
         assert_eq!(block_count(1024, 8), 1);
-        assert_eq!(block_count(PAR_MIN_BLOCK, 8), 1, "one block's worth is not splittable");
+        assert_eq!(
+            block_count(PAR_MIN_BLOCK, 8),
+            1,
+            "one block's worth is not splittable"
+        );
         assert_eq!(block_count(2 * PAR_MIN_BLOCK, 8), 2);
-        assert_eq!(block_count(64 * PAR_MIN_BLOCK, 8), 8, "capped by the thread budget");
-        assert_eq!(block_count(64 * PAR_MIN_BLOCK, 1), 1, "single thread never splits");
+        assert_eq!(
+            block_count(64 * PAR_MIN_BLOCK, 8),
+            8,
+            "capped by the thread budget"
+        );
+        assert_eq!(
+            block_count(64 * PAR_MIN_BLOCK, 1),
+            1,
+            "single thread never splits"
+        );
     }
 }
 
@@ -339,7 +350,10 @@ mod encoder_integration {
             // Sanity: it really did take the parallel branch on an input this
             // size, so a silently-serial fallback cannot pass as a success.
             let blocks = super::block_count((w * ch + 1) * h, threads);
-            assert!(blocks > 1, "threads={threads}: expected a split, got {blocks}");
+            assert!(
+                blocks > 1,
+                "threads={threads}: expected a split, got {blocks}"
+            );
         }
     }
 }
