@@ -3,8 +3,8 @@ use io::{Read, Write};
 use ops::{Deref, DerefMut};
 use std::{borrow, error, fmt, io, mem, ops, result};
 
+use crate::flate::ZlibWriter as ZlibEncoder;
 use crc32fast::Hasher as Crc32;
-use flate2::write::ZlibEncoder;
 
 use crate::chunk::{self, ChunkType};
 use crate::common::{
@@ -582,11 +582,7 @@ pub(crate) fn write_chunk<W: Write>(w: W, name: chunk::ChunkType, data: &[u8]) -
 
 /// [`write_chunk`] with an `io::Result`, so it can be called from a `Write`
 /// impl without a detour through [`EncodingError`] and back.
-fn write_chunk_io<W: Write>(
-    mut w: W,
-    name: chunk::ChunkType,
-    data: &[u8],
-) -> std::io::Result<()> {
+fn write_chunk_io<W: Write>(mut w: W, name: chunk::ChunkType, data: &[u8]) -> std::io::Result<()> {
     w.write_be(data.len() as u32)?;
     w.write_all(&name.0)?;
     w.write_all(data)?;
@@ -861,7 +857,14 @@ impl<W: Write> Writer<W> {
                 for line in data.chunks(in_len) {
                     let filter_type = {
                         crate::prof_scope!(crate::prof::ENC_FILTER);
-                        filter(filter_method, adaptive_method, bpp, prev, line, &mut current)
+                        filter(
+                            filter_method,
+                            adaptive_method,
+                            bpp,
+                            prev,
+                            line,
+                            &mut current,
+                        )
                     };
                     filtered.push(filter_type as u8);
                     filtered.extend_from_slice(&current);
@@ -883,11 +886,18 @@ impl<W: Write> Writer<W> {
             }
 
             {
-                let mut zlib = ZlibEncoder::new(&mut sink, self.info.compression.to_options());
+                let mut zlib = ZlibEncoder::new(&mut sink, self.info.compression.to_level());
                 for line in data.chunks(in_len) {
                     let filter_type = {
                         crate::prof_scope!(crate::prof::ENC_FILTER);
-                        filter(filter_method, adaptive_method, bpp, prev, line, &mut current)
+                        filter(
+                            filter_method,
+                            adaptive_method,
+                            bpp,
+                            prev,
+                            line,
+                            &mut current,
+                        )
                     };
                     {
                         crate::prof_scope!(crate::prof::ENC_DEFLATE);
@@ -906,7 +916,9 @@ impl<W: Write> Writer<W> {
 
         let zlib_encoded = match self.info.compression {
             Compression::Fast => {
-                let mut compressor = fdeflate::Compressor::new(std::io::Cursor::new(Vec::new()))?;
+                let mut compressor = rusty_zlib::compat::fdeflate::Compressor::new(
+                    std::io::Cursor::new(Vec::new()),
+                )?;
 
                 let mut current = vec![0; in_len + 1];
                 for line in data.chunks(in_len) {
@@ -935,7 +947,9 @@ impl<W: Write> Writer<W> {
                     compressor.finish()?.into_inner()
                 };
                 if compressed.len()
-                    > fdeflate::StoredOnlyCompressor::<()>::compressed_size((in_len + 1) * height)
+                    > rusty_zlib::compat::fdeflate::StoredOnlyCompressor::<()>::compressed_size(
+                        (in_len + 1) * height,
+                    )
                 {
                     // Write uncompressed data since the result from fast compression would take
                     // more space than that.
@@ -944,8 +958,9 @@ impl<W: Write> Writer<W> {
                     // requested by the user. Doing filtering again would only add performance
                     // cost for both encoding and subsequent decoding, without improving the
                     // compression ratio.
-                    let mut compressor =
-                        fdeflate::StoredOnlyCompressor::new(std::io::Cursor::new(Vec::new()))?;
+                    let mut compressor = rusty_zlib::compat::fdeflate::StoredOnlyCompressor::new(
+                        std::io::Cursor::new(Vec::new()),
+                    )?;
                     for line in data.chunks(in_len) {
                         compressor.write_data(&[0])?;
                         compressor.write_data(line)?;
@@ -995,7 +1010,7 @@ impl<W: Write> Writer<W> {
             _ => {
                 let mut current = vec![0; in_len];
 
-                let mut zlib = ZlibEncoder::new(Vec::new(), self.info.compression.to_options());
+                let mut zlib = ZlibEncoder::new(Vec::new(), self.info.compression.to_level());
                 for line in data.chunks(in_len) {
                     let filter_type = {
                         crate::prof_scope!(crate::prof::ENC_FILTER);
@@ -1348,7 +1363,7 @@ pub(crate) fn write_iccp_chunk<W: Write>(
 
     data.extend(profile_name.into_iter().chain([0, 0]));
 
-    let mut encoder = ZlibEncoder::new(data, flate2::Compression::default());
+    let mut encoder = ZlibEncoder::new(data, 6);
     encoder.write_all(icc_profile)?;
 
     write_chunk(w, chunk::iCCP, &encoder.finish()?)
@@ -1637,7 +1652,7 @@ impl<'a, W: Write> StreamWriter<'a, W> {
         let mut chunk_writer = ChunkWriter::new(writer, buf_len);
         let (line_len, to_write) = chunk_writer.next_frame_info();
         chunk_writer.write_header()?;
-        let zlib = ZlibEncoder::new(chunk_writer, compression.to_options());
+        let zlib = ZlibEncoder::new(chunk_writer, compression.to_level());
 
         Ok(StreamWriter {
             writer: Wrapper::Zlib(zlib),
@@ -1880,7 +1895,7 @@ impl<'a, W: Write> StreamWriter<'a, W> {
         // now it can be taken because the next statements cannot cause any errors
         match self.writer.take() {
             Wrapper::Chunk(wrt) => {
-                let encoder = ZlibEncoder::new(wrt, self.compression.to_options());
+                let encoder = ZlibEncoder::new(wrt, self.compression.to_level());
                 self.writer = Wrapper::Zlib(encoder);
             }
             _ => unreachable!(),
@@ -1981,23 +1996,18 @@ impl<W: Write> Drop for StreamWriter<'_, W> {
 /// Since this only contains trait impls, there is no need to make this public, they are simply
 /// available when the mod is compiled as well.
 impl Compression {
-    /// Numeric DEFLATE level, for the parallel path which drives `Compress`
-    /// directly rather than through `ZlibEncoder`.
-    #[cfg(feature = "parallel")]
+    /// The zlib level (0-9): the levels flate2's `Compression::default()`,
+    /// `fast()`, `best()` and `none()` stood for.
     fn to_level(self) -> u32 {
-        self.to_options().level()
-    }
-
-    fn to_options(self) -> flate2::Compression {
         #[allow(deprecated)]
         match self {
-            Compression::Default => flate2::Compression::default(),
-            Compression::Fast => flate2::Compression::fast(),
-            Compression::Best => flate2::Compression::best(),
+            Compression::Default => 6,
+            Compression::Fast => 1,
+            Compression::Best => 9,
             #[allow(deprecated)]
-            Compression::Huffman => flate2::Compression::none(),
+            Compression::Huffman => 0,
             #[allow(deprecated)]
-            Compression::Rle => flate2::Compression::none(),
+            Compression::Rle => 0,
         }
     }
 }
